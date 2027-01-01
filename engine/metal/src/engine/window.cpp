@@ -116,7 +116,7 @@ static const char* gdn_scan_name(const std::string& device, int T) {
     }();
     if (!forced.empty()) return forced.c_str();
     if (device == "Apple M4") return "gdn_scanr_4_8";
-    if (device.rfind("Apple M1", 0) == 0) return "gdn_scanr_4_8";
+    if (device.rfind("Apple M1", 0) == 0) return T >= 4096 ? "gdn_scanr_4_4" : "gdn_scanr_4_8";
     if (device == "Apple M5 Max" && T >= 4096) return "gdn_scanr_4_4";
     return "gdn_scanr_4";
 }
