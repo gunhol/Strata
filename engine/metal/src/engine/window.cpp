@@ -2317,6 +2317,23 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     }
     static const bool mma_dense = !(std::getenv("STRATA_METAL_MMA_DENSE") && std::string(std::getenv("STRATA_METAL_MMA_DENSE")) == "0");
     auto fq_it = (!wb && !mtp && !f16_enc_ && ty == ref::Q8_0) ? fq8_.find(t.name) : fq8_.end();
+    static const bool q8_opt = !(std::getenv("STRATA_METAL_Q8_OPT") && std::string(std::getenv("STRATA_METAL_Q8_OPT")) == "0");
+    if (q8_opt && g_apple7 && f16_enc_ && ty == ref::Q8_0 && ntok == 1 && n_in >= 2048 && n_out >= 2048 && n_out <= 16384 && (n_in / 32) % 4 == 0) {
+        // Measured on Apple M1 Max (gemv_parity --one Q8_0 2048 8192): 16,1,8,4 hits 52.75 us (338 GB/s) vs 16,1,4,1 56.33 us (+6.8%)
+        L = 16; Rr = 1; S = 8; K = 4;
+    }
+    if (q8_opt && g_apple7 && f16_enc_ && !wb && !mtp && (ty == ref::Q5_K || ty == ref::Q6_K) && n_in >= 2048 && n_out >= 2048 && (n_in % 256 == 0)) {
+        // Measured on Apple M1 Max (gemv_parity --one Q5_K/Q6_K 2048x8192 & 4096x2048):
+        //   Q5_K ntok=2: 8,1,4,1 (80.9 us vs 83.8); ntok=3..4: 8,2,4,1 (124.7/150.3 us vs 176.1/241.3, +41%/+61%)
+        //   Q6_K ntok=2..4: 8,1,4,1 (62.7/85.7/99.3 us vs 65.1/102.3/132.3); ntok=5..8: 4,1,4,1 (128.2 us vs 188.7, +47%)
+        if (ty == ref::Q5_K) {
+            if (ntok == 2) { L = 8; Rr = 1; S = 4; K = 1; }
+            else if (ntok >= 3 && ntok <= 4) { L = 8; Rr = 2; S = 4; K = 1; }
+        } else {
+            if (ntok >= 2 && ntok <= 4) { L = 8; Rr = 1; S = 4; K = 1; }
+            else if (ntok >= 5 && ntok <= 8) { L = 4; Rr = 1; S = 4; K = 1; }
+        }
+    }
     const bool use_fq8 = kqp_metal_on_ && mma_dense && fq_it != fq8_.end();
     // Keep non-FQ8 matrices (e.g. BF16 ple_key/ple_value/router) on a single exact reduction path across all T=1..64
     // so Plain (T=2), MTP (T=4), DFlash2 (T=8..16), and C1..C64 are 100% bit-exact!
@@ -2334,6 +2351,19 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
                         ((K == 1 && (L == 16 || L == 32 || L == 8)) || (K == 2 && L == 32));
     const int k16 = (!use_fq8 && !use_mma_q8 && !use_mma_bf16 && !wide_gemv && !use_sg && !use_sg_sm && !use_1row && (f16_enc_ || (mtp && mtp_f16())) && x.n == n_in) ? x16_kind(ty) : -1;
     const bool f16 = k16 >= 0 && gemv16_tile(L, Rr, S, K);
+    // Apple7 (M1) fast native Q8_0 FP16 paths (zero repack RAM):
+    //   - T=1 (n_in==512, n_out>=2048): gemv16_x_q8_8_1_4 (5.6 us vs 8 us)
+    //   - T=2 (n_in>=512, n_out>=512):  gemv16_x_q8 (255 GB/s vs 182 GB/s, +40%)
+    //   - T=3..8 (n_in>=512, n_out>=256): gemv16_mma_q8 (184 GB/s flat T=3..8 vs 118 GB/s at T=6, +54%)
+    const bool q8_fast_ok = q8_opt && g_apple7 && kqp_metal_on_ && f16 && !wb && !mtp && ty == ref::Q8_0 && ntok <= 8 && n_in >= 512 && (n_in % 32 == 0);
+    const bool use_x16_q8 = q8_fast_ok && ntok == 2 && n_out >= 512;
+    const bool use_mma16_q8 = q8_fast_ok && ntok >= 3 && n_out >= 256;
+    // Q5_K MMA beats best gemv16 at ntok=5..8 (156.4 us vs 196.0 us best / 331.1 us stock on 2048x8192).
+    // Q6_K MMA (1,4,4) beats best gemv16 at ntok=5..8 on 4096x2048 (74.9 us vs 78.7 us / 95.1 us stock).
+    const bool use_mma16_q5k = q8_opt && g_apple7 && kqp_metal_on_ && f16 && !wb && !mtp && ty == ref::Q5_K &&
+                               ntok >= 5 && ntok <= 8 && n_in >= 512 && (n_in % 256 == 0) && n_out >= 256;
+    const bool use_mma16_q6k = q8_opt && g_apple7 && kqp_metal_on_ && f16 && !wb && !mtp && ty == ref::Q6_K &&
+                               ntok >= 5 && ntok <= 8 && n_in >= 4096 && (n_in % 256 == 0) && n_out >= 256 && n_out <= 4096;
     GemvArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ntok, (uint32_t) ref::row_bytes(t.type, n_in), (uint32_t) n_in,
                (uint32_t) y_stride};
     mtl::Dispatch d;
@@ -2356,7 +2386,37 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset),
               f16 ? mtl::Arg::B(x.b, x.x16_bytes() + (size_t) k16 * 2 * MAXT * n_in) : mtl::Arg::B(x.b, x.plane_bytes() * xkind(ty)),
               mtl::Arg::B(x.b, x.plane_bytes() * 4), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
-    if (use_mma_q8 || use_mma_bf16) {
+    if (use_mma16_q8 || use_mma16_q5k || use_mma16_q6k) {
+        if (use_mma16_q5k || use_mma16_q6k) d.args[1] = mtl::Arg::B(x.b, x.x16_bytes());   // RAW half plane 0
+        int mrt = 1, mks = 4;
+        if (use_mma16_q6k) {
+            mrt = 1; mks = 4;
+        } else if (use_mma16_q5k) {
+            mrt = (n_out >= 4096) ? 2 : 1;
+            mks = (n_out >= 4096) ? 2 : 4;
+        } else {
+            mrt = (n_out >= 2048 && n_in >= 2048) ? 2 : 1;
+            mks = (n_out >= 2048 && n_in >= 2048) ? 2 : 4;
+        }
+        const int msg = 4;
+        const int mrs = msg / mks;
+        const char* pfx = use_mma16_q5k ? "gemv16_mma_q5k_" : (use_mma16_q6k ? "gemv16_mma_q6k_" : "gemv16_mma_q8_");
+        const std::string fn = std::string(pfx) + std::to_string(mrt) + "_" + std::to_string(msg) + "_" + std::to_string(mks);
+        d.p = P(lib_, fn, mtl::Constants().i(0, ntok), fn + "#" + std::to_string(ntok));
+        const int rpt = mrs * mrt * 8;
+        d.grid[0] = (uint32_t) ((n_out + rpt - 1) / rpt);
+        d.grid[1] = (uint32_t) ((ntok + 15) / 16);
+        d.tg[0] = (uint32_t) (msg * 32);
+    } else if (use_x16_q8) {
+        const int xl = (n_in >= 2048) ? 16 : 8;
+        const int xr = 1;
+        const int xs = 4;
+        const std::string fn = "gemv16_x_q8_" + std::to_string(xl) + "_" + std::to_string(xr) + "_" + std::to_string(xs);
+        d.p = P(lib_, fn, mtl::Constants().i(0, ntok), fn + "#" + std::to_string(ntok));
+        const int rpt = xs * (32 / xl) * xr;
+        d.grid[0] = (uint32_t) ((n_out + rpt - 1) / rpt);
+        d.tg[0] = (uint32_t) (xs * 32);
+    } else if (use_mma_q8 || use_mma_bf16) {
         const int mrt = (n_out > 2048) ? 2 : 1;
         const int mks = (n_out <= 1024 && n_in >= 1024) ? 4 : 1;
         const int msg = 4;

@@ -148,7 +148,7 @@ int run_fq8_tail_parity(mtl::Context& cx) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = false, all = false, fq8 = false;
+    bool bench = false, all = false, fq8 = false, mma = false;
     double worst16 = -1;   // GEMV_F16: the worst tile
     int ntok = 1;
     std::string gguf_path;
@@ -159,6 +159,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--bench") bench = true;
         else if (a == "--fq8") fq8 = true;
+        else if (a == "--mma") mma = true;
         else if (a == "--all") all = true;
         else if (a == "--ntok") ntok = std::atoi(argv[++i]);
         else if (a == "--nin") {
@@ -183,6 +184,185 @@ int main(int argc, char** argv) {
         const int fails = run_fq8_tail_parity(cx);
         std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
         return fails ? 1 : 0;
+    }
+    if (mma) {
+        const int mlib = cx.compile({"quant.metal", "units.metal", "gemv.metal"},
+                                    "#define STRATA_Q4_LITE 1\n#define STRATA_KQP_METAL_ON 1\n#define STRATA_METAL_F16 1\n#include <metal_simdgroup_matrix>\n");
+        struct MCfg { const char* name; bool is_mma; int a, b, c; };
+        const MCfg mcfgs[] = {
+            {"gemv16_mma_q8_2_4_2", true, 2, 4, 2},
+            {"gemv16_mma_q8_1_4_4", true, 1, 4, 4},
+            {"gemv16_x_q8_8_1_4", false, 8, 1, 4},
+            {"gemv16_x_q8_16_1_4", false, 16, 1, 4},
+        };
+        const Shape mshapes[] = {
+            {"qkv 2048x8192", ref::Q8_0, 2048, 8192, 1},
+            {"ssm_out 4096x2048", ref::Q8_0, 4096, 2048, 1},
+            {"shexp_up 2048x512", ref::Q8_0, 2048, 512, 1},
+            {"shexp_dn 512x2048", ref::Q8_0, 512, 2048, 1},
+        };
+        int fails = 0;
+        for (const Shape& s : mshapes) {
+            const size_t rb = ref::row_bytes(ref::Q8_0, s.n_in), mb = rb * s.n_out;
+            const int copies = (int)std::max<size_t>(4, std::min<size_t>(32, (256ull << 20) / mb));
+            mtl::Buffer W = cx.alloc(mb * copies), x = cx.alloc(4 * (size_t)s.n_in * 16),
+                        xh = cx.alloc(2 * (size_t)s.n_in * 16), y = cx.alloc(4 * (size_t)s.n_out * 16),
+                        yr = cx.alloc(4 * (size_t)s.n_out * 16);
+            std::vector<uint8_t> tmp(mb);
+            ref::random_blocks(ref::Q8_0, tmp.data(), s.n_out, s.n_in, 77);
+            for (int c = 0; c < copies; ++c) std::memcpy(W.as<uint8_t>() + (size_t)c * mb, tmp.data(), mb);
+            ref::Rng r(13);
+            for (size_t i = 0; i < (size_t)s.n_in * 16; ++i) {
+                float v = r.sym();
+                x.as<float>()[i] = v;
+                xh.as<_Float16>()[i] = (_Float16)v;
+            }
+            for (int nt : {1, 2, 6}) {
+                mtl::Pipeline pr = cx.pipeline(lib, kname(ref::Q8_0, Cfg{16, 1, 4, 1}), mtl::Constants().i(0, nt));
+                GemvArgs a{(uint32_t)s.n_in, (uint32_t)s.n_out, (uint32_t)nt, (uint32_t)rb, (uint32_t)s.n_in, (uint32_t)s.n_out};
+                mtl::Dispatch dr; dr.p = &pr;
+                dr.args = {mtl::Arg::B(W), mtl::Arg::B(x), mtl::Arg::B(x), mtl::Arg::B(yr), mtl::Arg::V(a)};
+                dr.grid[0] = (s.n_out + rows_per_tg(Cfg{16, 1, 4, 1}) - 1) / rows_per_tg(Cfg{16, 1, 4, 1});
+                dr.tg[0] = 128;
+                cx.run({dr});
+                std::printf("=== %s ntok=%d (%.2f MB) ===\n", s.name, nt, mb / 1e6);
+                for (const MCfg& mc : mcfgs) {
+                    mtl::Pipeline pm = cx.pipeline(mlib, mc.name, mtl::Constants().i(0, nt));
+                    const int rpt = mc.is_mma ? ((mc.b / mc.c) * mc.a * 8) : (mc.c * (32 / mc.a) * mc.b);
+                    const int sg = mc.is_mma ? mc.b : mc.c;
+                    const int R = std::max(copies, 16);
+                    std::vector<mtl::Dispatch> ds;
+                    for (int k = 0; k < R; ++k) {
+                        mtl::Dispatch d; d.p = &pm;
+                        d.args = {mtl::Arg::B(W, (size_t)(k % copies) * mb), mtl::Arg::B(xh), mtl::Arg::B(x), mtl::Arg::B(y), mtl::Arg::V(a)};
+                        d.grid[0] = (uint32_t)((s.n_out + rpt - 1) / rpt);
+                        d.grid[1] = mc.is_mma ? (uint32_t)((nt + 15) / 16) : 1u;
+                        d.tg[0] = (uint32_t)(sg * 32);
+                        ds.push_back(d);
+                    }
+                    cx.warm(ds, 0.03);
+                    std::vector<double> ts;
+                    for (int i = 0; i < 5; ++i) ts.push_back(cx.run(ds) / R);
+                    const double m = median(ts);
+                    cx.run({ds[0]});
+                    double se = 0, sr = 0;
+                    for (size_t i = 0; i < (size_t)s.n_out * nt; ++i) {
+                        double g = y.as<float>()[i], r0 = yr.as<float>()[i];
+                        se += (g - r0) * (g - r0); sr += r0 * r0;
+                    }
+                    const double rel = std::sqrt(se / sr);
+                    const bool ok = rel < 2e-3;
+                    if (!ok) ++fails;
+                    std::printf("  %-22s: %7.2f us  %6.1f GB/s  relL2 %.2e %s\n", mc.name, m * 1e6, mb / m / 1e9, rel, ok ? "PASS" : "FAIL");
+                }
+            }
+            cx.free(W); cx.free(x); cx.free(xh); cx.free(y); cx.free(yr);
+        }
+        std::printf("TG %s\n", fails ? "FAILED" : "ALL PASS");
+        if (fails) return 1;
+        // Q5_K and Q6_K MMA parity + perf (raw half plane 0, plus s16 for Q5_K)
+        const int rlib = cx.compile({"quant.metal", "units.metal", "gemv.metal"}, "");
+        mtl::Pipeline pxp = cx.pipeline(rlib, "xprep");
+        struct KCfg { const char* name; int rt, sg, ks; };
+        const KCfg q5cfgs[] = {
+            {"gemv16_mma_q5k_2_4_2", 2, 4, 2},
+            {"gemv16_mma_q5k_1_4_4", 1, 4, 4},
+            {"gemv16_mma_q5k_1_4_2", 1, 4, 2},
+            {"gemv16_mma_q5k_2_4_1", 2, 4, 1},
+            {"gemv16_mma_q5k_1_4_1", 1, 4, 1},
+        };
+        const KCfg q6cfgs[] = {
+            {"gemv16_mma_q6k_2_4_2", 2, 4, 2},
+            {"gemv16_mma_q6k_1_4_4", 1, 4, 4},
+            {"gemv16_mma_q6k_1_4_2", 1, 4, 2},
+            {"gemv16_mma_q6k_2_4_1", 2, 4, 1},
+            {"gemv16_mma_q6k_1_4_1", 1, 4, 1},
+        };
+        const Shape kshapes[] = {
+            {"Q5_K 2048x8192", ref::Q5_K, 2048, 8192, 1},
+            {"Q5_K 4096x2048", ref::Q5_K, 4096, 2048, 1},
+            {"Q6_K 2048x8192", ref::Q6_K, 2048, 8192, 1},
+            {"Q6_K 4096x2048", ref::Q6_K, 4096, 2048, 1},
+        };
+        int kfails = 0;
+        for (const Shape& s : kshapes) {
+            const size_t rb = ref::row_bytes(s.type, s.n_in), mb = rb * s.n_out;
+            const int copies = (int)std::max<size_t>(4, std::min<size_t>(32, (256ull << 20) / mb));
+            mtl::Buffer W = cx.alloc(mb * copies), x = cx.alloc(4 * (size_t)s.n_in * 16),
+                        xp = cx.alloc(4 * (4 * (size_t)s.n_in * 16 + (size_t)(s.n_in / 16) * 16)),
+                        xh = cx.alloc(2 * (size_t)s.n_in * 16), y = cx.alloc(4 * (size_t)s.n_out * 16),
+                        yr = cx.alloc(4 * (size_t)s.n_out * 16);
+            std::vector<uint8_t> tmp(mb);
+            ref::random_blocks(s.type, tmp.data(), s.n_out, s.n_in, 77 + s.type);
+            for (int c = 0; c < copies; ++c) std::memcpy(W.as<uint8_t>() + (size_t)c * mb, tmp.data(), mb);
+            ref::Rng r(13 + s.type);
+            for (size_t i = 0; i < (size_t)s.n_in * 16; ++i) {
+                float v = r.sym();
+                x.as<float>()[i] = v;
+                xh.as<_Float16>()[i] = (_Float16)v;
+            }
+            cx.run({xprep_dispatch(pxp, x, xp, (uint32_t)s.n_in, 16u)});
+            const size_t plane = (size_t)4 * s.n_in * 16;
+            const KCfg* cfgs = (s.type == ref::Q5_K) ? q5cfgs : q6cfgs;
+            const int ncfgs = 5;
+            for (int nt : {1, 2, 6}) {
+                mtl::Pipeline pr = cx.pipeline(rlib, kname(s.type, Cfg{16, 1, 4, 1}), mtl::Constants().i(0, nt));
+                GemvArgs a{(uint32_t)s.n_in, (uint32_t)s.n_out, (uint32_t)nt, (uint32_t)rb, (uint32_t)s.n_in, (uint32_t)s.n_out};
+                mtl::Dispatch dr; dr.p = &pr;
+                dr.args = {mtl::Arg::B(W), mtl::Arg::B(xp, plane * xkind(s.type)), mtl::Arg::B(xp, plane * 4), mtl::Arg::B(yr), mtl::Arg::V(a)};
+                dr.grid[0] = (s.n_out + rows_per_tg(Cfg{16, 1, 4, 1}) - 1) / rows_per_tg(Cfg{16, 1, 4, 1});
+                dr.tg[0] = 128;
+                cx.run({dr});
+                std::printf("=== %s ntok=%d (%.2f MB) ===\n", s.name, nt, mb / 1e6);
+                // Baseline FP32 gemv timing
+                {
+                    const int R = std::max(copies, 16);
+                    std::vector<mtl::Dispatch> ds;
+                    for (int k = 0; k < R; ++k) {
+                        mtl::Dispatch d = dr;
+                        d.args[0] = mtl::Arg::B(W, (size_t)(k % copies) * mb);
+                        ds.push_back(d);
+                    }
+                    cx.warm(ds, 0.03);
+                    std::vector<double> ts;
+                    for (int i = 0; i < 5; ++i) ts.push_back(cx.run(ds) / R);
+                    const double m = median(ts);
+                    std::printf("  %-22s: %7.2f us  %6.1f GB/s  (fp32 ref)\n", kname(s.type, Cfg{16, 1, 4, 1}).c_str(), m * 1e6, mb / m / 1e9);
+                }
+                for (int ci = 0; ci < ncfgs; ++ci) {
+                    const KCfg& kc = cfgs[ci];
+                    mtl::Pipeline pm = cx.pipeline(mlib, kc.name, mtl::Constants().i(0, nt));
+                    const int rpt = (kc.sg / kc.ks) * kc.rt * 8;
+                    const int R = std::max(copies, 16);
+                    std::vector<mtl::Dispatch> ds;
+                    for (int k = 0; k < R; ++k) {
+                        mtl::Dispatch d; d.p = &pm;
+                        d.args = {mtl::Arg::B(W, (size_t)(k % copies) * mb), mtl::Arg::B(xh), mtl::Arg::B(xp, plane * 4), mtl::Arg::B(y), mtl::Arg::V(a)};
+                        d.grid[0] = (uint32_t)((s.n_out + rpt - 1) / rpt);
+                        d.grid[1] = (uint32_t)((nt + 15) / 16);
+                        d.tg[0] = (uint32_t)(kc.sg * 32);
+                        ds.push_back(d);
+                    }
+                    cx.warm(ds, 0.03);
+                    std::vector<double> ts;
+                    for (int i = 0; i < 5; ++i) ts.push_back(cx.run(ds) / R);
+                    const double m = median(ts);
+                    cx.run({ds[0]});
+                    double se = 0, sr = 0;
+                    for (size_t i = 0; i < (size_t)s.n_out * nt; ++i) {
+                        double g = y.as<float>()[i], r0 = yr.as<float>()[i];
+                        se += (g - r0) * (g - r0); sr += r0 * r0;
+                    }
+                    const double rel = std::sqrt(se / sr);
+                    const bool ok = rel < 2e-3 && std::isfinite(rel);
+                    if (!ok) ++kfails;
+                    std::printf("  %-22s: %7.2f us  %6.1f GB/s  relL2 %.2e %s\n", kc.name, m * 1e6, mb / m / 1e9, rel, ok ? "PASS" : "FAIL");
+                }
+            }
+            cx.free(W); cx.free(x); cx.free(xp); cx.free(xh); cx.free(y); cx.free(yr);
+        }
+        std::printf("K-MMA %s\n", kfails ? "FAILED" : "ALL PASS");
+        return kfails ? 1 : 0;
     }
     const int MAXT = 8;
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
